@@ -1,0 +1,125 @@
+name: build hma-uidfake 0.4.0
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SRC_REPO: Anatdx/hma-uidfake
+  SRC_SHA: 1c71b6cc72b904812bdcf76af6885f17b2db8c95
+  LKM_REPO: Rouyashiki/lkmloader
+  LKM_SHA: 7c170534097d1d6c58e77b3e5198d30eb72ebf43
+  VERSION: 0.4.0+1c71b6c
+  VERSION_CODE: "4000"
+
+jobs:
+  lkm:
+    name: ko (${{ matrix.kmi }})
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/ylarod/ddk:${{ matrix.kmi }}-20260828
+      options: --privileged
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { kmi: android12-5.10, clang: clang-r416183b }
+          - { kmi: android13-5.10, clang: clang-r450784e }
+          - { kmi: android13-5.15, clang: clang-r450784e }
+          - { kmi: android14-5.15, clang: clang-r487747c }
+          - { kmi: android14-6.1,  clang: clang-r487747c }
+          - { kmi: android15-6.6,  clang: clang-r510928 }
+          - { kmi: android16-6.12, clang: clang-r536225 }
+          - { kmi: android17-6.18, clang: clang-r584948c }
+    steps:
+      - name: Fetch source at pinned commit
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/src"
+          url="https://codeload.github.com/$SRC_REPO/tar.gz/$SRC_SHA"
+          if command -v curl >/dev/null 2>&1; then
+            curl -fsSL "$url" | tar -xz -C "$GITHUB_WORKSPACE/src" --strip-components=1
+          else
+            wget -qO- "$url" | tar -xz -C "$GITHUB_WORKSPACE/src" --strip-components=1
+          fi
+
+      - name: Build ${{ matrix.kmi }}
+        working-directory: ${{ github.workspace }}/src
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          UG_KBUILD_JOBS="$(nproc)" bash scripts/build-kmi.sh \
+            "${{ matrix.kmi }}" "${{ matrix.clang }}" \
+            "$GITHUB_WORKSPACE/stage/${{ matrix.kmi }}" \
+            "out/${{ matrix.kmi }}_arm64_hma_uidfake.ko"
+
+      - name: Upload ko
+        uses: actions/upload-artifact@v4
+        with:
+          name: ko-${{ matrix.kmi }}
+          path: ${{ github.workspace }}/src/out/*.ko
+          if-no-files-found: error
+
+  pack:
+    name: pack module zip
+    needs: lkm
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch source at pinned commit
+        run: |
+          set -euo pipefail
+          mkdir -p src
+          curl -fsSL "https://codeload.github.com/$SRC_REPO/tar.gz/$SRC_SHA" \
+            | tar -xz -C src --strip-components=1
+
+      - name: Fetch lkmloader submodule at pinned commit
+        run: |
+          set -euo pipefail
+          mkdir -p src/external/lkmloader
+          curl -fsSL "https://codeload.github.com/$LKM_REPO/tar.gz/$LKM_SHA" \
+            | tar -xz -C src/external/lkmloader --strip-components=1
+
+      - name: Download all ko artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: src/build/ko
+          pattern: ko-*
+          merge-multiple: true
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y nlohmann-json3-dev zlib1g-dev
+
+      - name: Set up Android NDK r27c
+        uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r27c
+
+      - name: Configure and pack
+        working-directory: src
+        run: |
+          set -euo pipefail
+          ls -l build/ko
+          cmake -S . -B build \
+            -DUG_NDK="${{ steps.ndk.outputs.ndk-path }}" \
+            -DUG_USE_PREBUILT_KO=ON \
+            -DUG_VERSION_OVERRIDE="$VERSION" \
+            -DUG_VERSION_CODE_OVERRIDE="$VERSION_CODE"
+          cmake --build build -j"$(nproc)"
+          ls -l build/dist
+          sha256sum build/dist/*.zip
+
+      - name: Upload module zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: module-zip
+          path: src/build/dist/*.zip
+          if-no-files-found: error
